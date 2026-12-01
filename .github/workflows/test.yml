@@ -1,6 +1,9 @@
 name: Tests
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
 
 permissions:
   contents: read
@@ -21,4 +24,11 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends bubblewrap
-          sh tests/network.sh
+          # Ubuntu restricts unprivileged user namespaces by default.
+          sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          profile ramusb-network-test flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          sudo aa-exec -p ramusb-network-test -- runuser -u "$(id -un)" -- sh tests/network.sh
