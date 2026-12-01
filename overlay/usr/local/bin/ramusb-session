@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+uid=$(id -u)
+[ "$uid" != 0 ] || { echo 'Start the desktop as the live user.' >&2; exit 1; }
+XDG_RUNTIME_DIR=/run/user/$uid
+[ "$(stat -c '%u:%a' "$XDG_RUNTIME_DIR")" = "$uid:700" ] ||
+    { echo 'The desktop runtime directory must be private to the live user.' >&2; exit 1; }
+export XDG_RUNTIME_DIR LIBSEAT_BACKEND=seatd XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway
+count=0
+until [ -S /run/seatd.sock ]; do
+    count=$((count + 1))
+    [ "$count" -le 150 ] || { echo 'seatd did not start.' >&2; exit 1; }
+    sleep 0.2
+done
+exec dbus-run-session -- sway -c /etc/sway/config

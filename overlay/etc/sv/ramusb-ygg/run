@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+umask 077
+/usr/local/sbin/ramusb-ygg-peer --initialize
+[ -c /dev/net/tun ] || modprobe tun
+# Follow the capability restrictions of the Void yggdrasil service.
+caps='-all,+NET_ADMIN,+NET_RAW'
+exec setpriv --inh-caps "$caps" --bounding-set "$caps" \
+    /usr/bin/yggdrasil -useconffile /run/ramusb-ygg/config.json >/dev/null 2>&1

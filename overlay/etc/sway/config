@@ -1,0 +1,19 @@
+set $mod Mod4
+xwayland disable
+font pango:DejaVu Sans Mono 10
+output * bg #25323a solid_color
+default_border pixel 2
+floating_modifier $mod normal
+
+bindsym $mod+Return exec foot
+bindsym $mod+b exec foot --hold --title=Bridges sudo /usr/local/sbin/ramusb-bridges
+bindsym $mod+t exec /usr/local/bin/ramusb-open tor
+bindsym $mod+i exec /usr/local/bin/ramusb-open i2p
+bindsym $mod+y exec /usr/local/bin/ramusb-open ygg
+bindsym $mod+Shift+q kill
+bindsym $mod+f fullscreen toggle
+bindsym $mod+Left focus left
+bindsym $mod+Right focus right
+bindsym $mod+Up focus up
+bindsym $mod+Down focus down
+bindsym $mod+Shift+e exit

@@ -1,0 +1,2 @@
+# Redirection is opened by the desktop user. The importer reads only stdin.
+anon ALL=(root) NOPASSWD: /usr/local/sbin/ramusb-bridges ""

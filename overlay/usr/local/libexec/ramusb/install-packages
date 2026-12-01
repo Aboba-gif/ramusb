@@ -1,0 +1,47 @@
+#!/bin/sh
+set -eu
+
+for archive in /cache/*.xbps; do
+    ln -s "$archive" /repo/
+done
+xbps-rindex -a /repo/*.xbps
+target=$(xbps-query -i --repository=/repo -p pkgver -- "$1")
+installed=$(xbps-query -p pkgver -- "$1" 2>/dev/null) || installed=
+if [ "$target" = "$installed" ]; then
+    printf '%s is already installed.\n' "$target"
+    exit 0
+fi
+
+# XBPS also sets ownership and times on existing files. Give it private,
+# writable copies of original live files that belong to an upgrade.
+scratch=$(mktemp -d /usr/.ramusb-update.XXXXXXXX)
+for archive in /cache/*.xbps; do
+    version=$(xbps-uhelper binpkgver "${archive##*/}")
+    name=$(xbps-uhelper getpkgname "$version")
+    old=$(xbps-query -p pkgver -- "$name" 2>/dev/null) || continue
+    [ "$old" != "$version" ] || continue
+    xbps-query -f "$name" > /tmp/installed-files
+    while IFS= read -r entry; do
+        case $entry in /usr/*) ;; *) continue ;; esac
+        if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then
+            entry=${entry%%" -> "*}
+        fi
+        [ -f "$entry" ] || [ -L "$entry" ] || continue
+        [ "$(stat -c %u -- "$entry")" = 65534 ] || continue
+        if [ ! -L "$entry" ] && [ ! -r "$entry" ]; then
+            # Only hide this lower file in the uncommitted layer. The signed
+            # replacement, including its original mode, is installed by XBPS.
+            rm -- "$entry"
+            continue
+        fi
+        cp -P --preserve=mode,timestamps -- "$entry" "$scratch/file"
+        mv -fT -- "$scratch/file" "$entry"
+    done < /tmp/installed-files
+done
+rmdir "$scratch"
+
+manager=$(xbps-query -i --repository=/repo -p pkgver xbps 2>/dev/null) || manager=
+if [ -n "$manager" ] && [ "$1" != xbps ] && [ "$manager" != "$(xbps-query -p pkgver xbps)" ]; then
+    xbps-install -i -R /repo -uy xbps
+fi
+exec xbps-install -i -R /repo -y -- "$1"

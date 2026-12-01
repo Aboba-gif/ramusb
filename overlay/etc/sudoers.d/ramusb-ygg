@@ -1,0 +1,1 @@
+anon ALL=(root) NOPASSWD: /usr/local/sbin/ramusb-ygg-peer ""

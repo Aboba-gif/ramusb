@@ -1,0 +1,70 @@
+#!/bin/bash
+set -eu
+PATH=/usr/bin:/bin
+export PATH
+umask 077
+
+usage() { printf '%s\n' 'Usage: ramusb [--plan] tor|i2p|ygg'; }
+die() { printf 'ramusb: %s\n' "$*" >&2; exit 1; }
+
+plan=false
+if [ "$#" = 1 ] && [ "$1" = --help ]; then usage; exit 0; fi
+if [ "$#" = 2 ] && [ "$1" = --plan ]; then plan=true; shift; fi
+if [ "$#" != 1 ]; then usage >&2; exit 2; fi
+case $1 in
+    tor) description='Firefox on Wayland; private network namespace; Tor SOCKS Unix socket' ;;
+    i2p) description='Firefox on Wayland; HTTP/HTTPS proxy 127.0.0.1:4444' ;;
+    ygg) description='Firefox on Wayland; system IPv6 routing' ;;
+    *) usage >&2; exit 2 ;;
+esac
+mode=$1
+if [ "$plan" = true ]; then printf '%s: %s\n' "$mode" "$description"; exit 0; fi
+
+uid=$(id -u)
+[ "$uid" != 0 ] && [ "$uid" = "$(id -ru)" ] || die 'run as a regular desktop user'
+runtime=${XDG_RUNTIME_DIR:-}
+case $runtime in /*) ;; *) die 'a Wayland session with XDG_RUNTIME_DIR is required' ;; esac
+[ "$(stat -Lc '%u:%a' "$runtime")" = "$uid:700" ] || die 'insecure XDG_RUNTIME_DIR'
+display=${WAYLAND_DISPLAY:-}
+case $display in ''|*/*|.|..) die 'a local Wayland display is required' ;; esac
+[ -S "$runtime/$display" ] || die 'Wayland socket is unavailable'
+prefs=/usr/local/share/ramusb
+
+if [ "$mode" = tor ]; then
+    [ -S /run/ramusb-tor/socks ] || die 'Tor SOCKS socket is unavailable'
+    # Build a new filesystem. No host home, /run, /tmp, X11 or D-Bus socket.
+    # Bind the stable Tor directory so a replacement SOCKS socket remains visible.
+    exec /usr/bin/bwrap --unshare-user --unshare-net --unshare-ipc --unshare-pid \
+        --unshare-uts --new-session --die-with-parent --cap-drop ALL --clearenv \
+        --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/bin /sbin \
+        --symlink usr/lib /lib --ro-bind /lib64 /lib64 \
+        --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache \
+        --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group \
+        --ro-bind /etc/fonts /etc/fonts --ro-bind-try /etc/ssl/certs /etc/ssl/certs \
+        --ro-bind-try /etc/ssl/cert.pem /etc/ssl/cert.pem \
+        --proc /proc --dev /dev --tmpfs /tmp \
+        --perms 0700 --tmpfs /home/browser --perms 0700 --tmpfs /run/desktop \
+        --ro-bind "$runtime/$display" /run/desktop/wayland-0 \
+        --ro-bind /run/ramusb-tor /run/ramusb-tor --chdir /home/browser \
+        --setenv HOME /home/browser --setenv PATH /usr/bin:/bin --setenv LANG C.UTF-8 \
+        --setenv XDG_RUNTIME_DIR /run/desktop --setenv WAYLAND_DISPLAY wayland-0 \
+        --setenv GDK_BACKEND wayland --setenv MOZ_ENABLE_WAYLAND 1 \
+        --setenv NO_AT_BRIDGE 1 --setenv GTK_USE_PORTAL 0 \
+        -- /bin/sh -ec '
+            umask 077
+            mkdir "$HOME/profile"
+            cp /usr/local/share/ramusb/tor.js "$HOME/profile/user.js"
+            exec /usr/bin/firefox --no-remote --profile "$HOME/profile" about:blank
+        ' </dev/null >/dev/null 2> >(/usr/bin/cat >&2)
+fi
+
+# Ephemeral profiles are not registered in the normal Firefox profile manager.
+profile=$(mktemp -d -- "$runtime/ramusb-$mode.XXXXXXXX")
+trap 'rm -rf -- "$profile"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+cp "$prefs/$mode.js" "$profile/user.js"
+unset DISPLAY
+export GDK_BACKEND=wayland MOZ_ENABLE_WAYLAND=1
+/usr/bin/firefox --no-remote --profile "$profile" about:blank

@@ -1,0 +1,8 @@
+ClientOnly 1
+UseBridges 1
+ClientTransportPlugin obfs4,webtunnel,snowflake,meek_lite exec /usr/local/libexec/ramusb/lyrebird
+SocksPort unix:/run/ramusb-tor/socks WorldWritable RelaxDirModeCheck IsolateSOCKSAuth
+ControlPort 0
+DataDirectory /run/ramusb-tor-data
+SafeLogging 1
+RunAsDaemon 0

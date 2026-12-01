@@ -1,0 +1,140 @@
+#!/usr/bin/python3 -I
+"""Add one user-selected Yggdrasil peer for this live boot."""
+
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+
+
+STATE = Path("/run/ramusb-ygg")
+CONFIG = STATE / "config.json"
+SEED = Path("/etc/ramusb/ygg-peers")
+ADMIN = "/run/ramusb-ygg/admin.sock"
+SERVICE = "/var/service/ramusb-ygg"
+
+
+def peer_uri(raw):
+    if not raw or len(raw) > 2048 or not re.fullmatch(r"[!-~]+", raw) or "\\" in raw:
+        raise ValueError("enter one peer URI without whitespace")
+    uri = urlsplit(raw)
+    if (uri.scheme not in {"tls", "tcp", "quic", "ws", "wss"} or not uri.hostname or
+            uri.username is not None or uri.fragment or
+            not re.fullmatch(r"[A-Za-z0-9_.:%-]+", uri.hostname)):
+        raise ValueError("expected a network peer URI")
+    if uri.port == 0 or (uri.port is None and uri.scheme not in {"ws", "wss"}):
+        raise ValueError("peer port must be between 1 and 65535")
+    if uri.scheme not in {"ws", "wss"} and uri.path not in {"", "/"}:
+        raise ValueError("unexpected peer path")
+    return raw
+
+
+def save(config):
+    fd, name = tempfile.mkstemp(dir=STATE)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(config, stream)
+        os.replace(name, CONFIG)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def initialize():
+    if CONFIG.exists():
+        return
+    import fcntl
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    with (STATE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if CONFIG.exists():
+            return
+        generated = subprocess.check_output(["/usr/bin/yggdrasil", "-genconf", "-json"],
+                                            stderr=subprocess.DEVNULL, timeout=10)
+        config = json.loads(generated)
+        peers = SEED.read_text(encoding="utf-8").splitlines() if SEED.exists() else []
+        config.update(Peers=list(dict.fromkeys(peer_uri(peer) for peer in peers)),
+                      InterfacePeers={}, Listen=[], MulticastInterfaces=[], IfName="ygg0",
+                      NodeInfoPrivacy=True, AdminListen="unix://" + ADMIN)
+        save(config)
+
+
+def restart():
+    subprocess.run(["/usr/bin/sv", "-w", "10", "restart", SERVICE], check=True, timeout=15,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        try:
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(0.5)
+                client.connect(ADMIN)
+                client.sendall(b'{"request":"getSelf"}\n')
+                with client.makefile("rb") as response:
+                    reply = json.load(response)
+                if reply.get("status") == "success" and reply.get("response", {}).get("address"):
+                    return
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.1)
+    raise RuntimeError("Yggdrasil admin socket did not become ready")
+
+
+def add(peer):
+    import fcntl
+    initialize()
+    with (STATE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        config = json.loads(CONFIG.read_text(encoding="utf-8"))
+        if peer in config["Peers"]:
+            return False
+        previous = dict(config)
+        config["Peers"] = [*config["Peers"], peer]
+        save(config)
+        try:
+            restart()
+        except BaseException:
+            save(previous)
+            restart()
+            raise
+        return True
+
+
+def main():
+    if sys.argv[1:2] == ["--check"]:
+        if len(sys.argv) < 3:
+            sys.exit("Provide a peer URI to check.")
+        try:
+            for peer in sys.argv[2:]:
+                peer_uri(peer)
+        except ValueError as error:
+            sys.exit(f"Invalid Yggdrasil peer: {error}")
+        return
+    if os.geteuid() != 0:
+        sys.exit("Run sudo /usr/local/sbin/ramusb-ygg-peer.")
+    os.umask(0o077)
+    try:
+        if sys.argv[1:] == ["--initialize"]:
+            initialize()
+            return
+        if sys.argv[1:]:
+            sys.exit("Provide one peer URI through standard input.")
+        if sys.stdin.isatty():
+            print("Paste the trusted peer URI and press Enter.", file=sys.stderr)
+            line = sys.stdin.readline(2051)
+        else:
+            line = sys.stdin.read(2051)
+        if add(peer_uri(line.rstrip("\r\n"))):
+            print("Peer saved for this live boot. Remote connectivity depends on the peer.")
+        else:
+            print("Peer already configured for this live boot.")
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        sys.exit("Unable to configure Yggdrasil. Check the peer URI and the local service.")
+
+
+if __name__ == "__main__":
+    main()

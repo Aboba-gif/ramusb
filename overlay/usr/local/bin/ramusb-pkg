@@ -1,0 +1,250 @@
+#!/usr/bin/python3 -I
+import argparse
+from contextlib import contextmanager
+import filecmp
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from uuid import uuid4
+
+
+ENV = {"PATH": "/usr/bin:/bin", "LANG": "C"}
+MAPPED = ["/usr/bin/unshare", "--map-auto", "--map-root-user"]
+TREES = ("root", "usr", "etc", "var")
+DESKTOP_ID = 1000
+LIVE = Path("/")
+
+
+def seed_base(base):
+    root = base / "root"
+    for tree in TREES:
+        (base / tree).mkdir()
+    for name in ("cache", "dev", "etc", "home", "opt", "proc", "repo", "root", "run", "srv", "tmp", "usr", "var"):
+        (root / name).mkdir()
+    (root / "home/pkg").mkdir()
+    for name in ("bin", "sbin", "lib", "lib64"):
+        source = LIVE / name
+        if source.is_symlink():
+            (root / name).symlink_to(os.readlink(source))
+    # A user namespace cannot modify root-owned lower directories. Mirror their
+    # names and modes so overlayfs can put new files beside the packaged ones.
+    usr = LIVE / "usr"
+    for parent, dirs, _ in os.walk(usr):
+        target = base / "usr" / Path(parent).relative_to(usr)
+        for name in dirs:
+            source = Path(parent) / name
+            if not source.is_symlink():
+                (target / name).mkdir(mode=(source.stat().st_mode & 0o777) | 0o700)
+    etc = base / "etc"
+    for name in ("passwd", "group"):
+        rows = []
+        has_desktop_id = False
+        for line in (LIVE / "etc" / name).read_text().splitlines():
+            fields = line.split(":")
+            if len(fields) != (7 if name == "passwd" else 4):
+                continue
+            fields[1] = "x"
+            fields[4 if name == "passwd" else 3] = ""
+            if fields[2] == str(DESKTOP_ID):
+                has_desktop_id = True
+                if name == "passwd":
+                    fields[5] = "/home/pkg"
+            rows.append(":".join(fields))
+        if not has_desktop_id:
+            rows.append(f"pkg:x:{DESKTOP_ID}:{DESKTOP_ID}::/home/pkg:/bin/sh" if name == "passwd"
+                        else f"pkg:x:{DESKTOP_ID}:")
+        (etc / name).write_text("\n".join(rows) + "\n")
+    users = (line.split(":", 1)[0] for line in (etc / "passwd").read_text().splitlines())
+    (etc / "shadow").write_text("".join(f"{user}:!:0:0:99999:7:::\n" for user in users))
+    (etc / "shadow").chmod(0o600)
+    for name in ("services", "protocols", "shells", "login.defs", "nsswitch.conf", "ld.so.conf", "os-release"):
+        source = LIVE / "etc" / name
+        if source.is_file():
+            shutil.copyfile(source, etc / name)
+    (etc / "hosts").write_text("127.0.0.1 localhost\n::1 localhost\n")
+    (etc / "resolv.conf").touch()
+    ca_bundle = LIVE / "etc/ssl/certs/ca-certificates.crt"
+    if ca_bundle.is_file():
+        certs = etc / "ssl/certs"
+        certs.mkdir(parents=True)
+        shutil.copyfile(ca_bundle, certs / "ca-certificates.crt")
+        (certs.parent / "cert.pem").symlink_to("certs/ca-certificates.crt")
+    db = base / "var/db/xbps"
+    db.mkdir(parents=True)
+    for entry in (LIVE / "var/db/xbps").iterdir():
+        if entry.is_file() and (entry.name.startswith("pkgdb-") or entry.name.endswith("-files.plist")):
+            shutil.copyfile(entry, db / entry.name)
+    if not list(db.glob("pkgdb-*.plist")):
+        raise ValueError("the Void package database is unavailable")
+
+
+def initialize(state):
+    if not (state / "base").exists():
+        with tempfile.TemporaryDirectory(dir=state) as scratch:
+            candidate = Path(scratch) / "base"
+            candidate.mkdir()
+            seed_base(candidate)
+            candidate.rename(state / "base")
+    home = state / "home"
+    if not home.exists():
+        candidate = state / "home.new"
+        candidate.mkdir(0o700, exist_ok=True)
+        subprocess.run(MAPPED + ["/usr/bin/chown", f"{DESKTOP_ID}:{DESKTOP_ID}", str(candidate)],
+                       env=ENV, check=True)
+        candidate.rename(home)
+
+
+def sandbox(state, layers, candidate=None):
+    args = MAPPED + ["/usr/bin/bwrap", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+                     "--new-session", "--die-with-parent", "--clearenv", "--cap-drop", "ALL"]
+    if candidate:
+        args.append("--unshare-net")
+    for tree in TREES:
+        sources = [state / "base" / tree] + [state / layer / tree for layer in layers]
+        if tree == "usr":
+            sources.insert(0, LIVE / "usr")
+        dest = "/" if tree == "root" else "/" + tree
+        if not candidate and len(sources) == 1:
+            args.extend(["--ro-bind", sources[0], dest])
+            continue
+        for source in sources:
+            args.extend(["--overlay-src", source])
+        if candidate:
+            upper, work = candidate / tree, candidate / (tree + "-work")
+            upper.mkdir()
+            work.mkdir()
+            args.extend(["--overlay", upper, work, dest])
+        else:
+            args.extend(["--ro-overlay", dest])
+    args.extend(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run",
+                 "--perms", "01777", "--tmpfs", "/tmp", "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+                 "--setenv", "LANG", "C.UTF-8"])
+    return args
+
+
+def package_db(state, layers):
+    for layer in reversed(["base", *layers]):
+        installed_db = state / layer / "var/db/xbps"
+        if any(installed_db.glob("pkgdb-*.plist")):
+            return installed_db
+    raise ValueError("the package database is unavailable")
+
+
+def install(state, layers, args):
+    fetch = runpy.run_path("/usr/local/bin/ramusb-fetch")["fetch"]
+    cache = Path(fetch(args.network, args.package, args.mirror, package_db(state, layers)))
+    if cache.parent != state.parent or not cache.name.startswith("ramusb-packages.") or cache.is_symlink():
+        raise ValueError("unexpected package cache path")
+    try:
+        install_cached(state, layers, args.package, cache)
+    finally:
+        shutil.rmtree(cache)
+
+
+@contextmanager
+def transaction(state, layers):
+    token = "layer-" + uuid4().hex
+    candidate = state / token
+    candidate.mkdir(0o700)
+    committed = False
+    try:
+        yield candidate
+        previous = package_db(state, layers)
+        updates = (candidate / "var/db/xbps").glob("pkgdb-*.plist")
+        if not any(not (previous / p.name).exists() or not filecmp.cmp(p, previous / p.name, shallow=False)
+                   for p in updates):
+            return
+        next_manifest = state / "next"
+        next_manifest.write_text("\n".join([*layers, token]) + "\n")
+        os.replace(next_manifest, state / "layers")
+        committed = True
+    finally:
+        if not committed:
+            try:
+                shutil.rmtree(candidate)
+            except PermissionError:
+                # Package hooks may have used subordinate IDs for service accounts.
+                subprocess.run(MAPPED + ["/usr/bin/rm", "-rf", "--one-file-system", "--", str(candidate)],
+                               env=ENV, check=True)
+
+
+def install_cached(state, layers, package, cache):
+    with transaction(state, layers) as candidate:
+        command = sandbox(state, layers, candidate)
+        for capability in ("CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETUID", "SETGID", "SYS_CHROOT", "SETFCAP"):
+            command.extend(["--cap-add", "CAP_" + capability])
+        helper = Path(__file__).resolve().parents[1] / "libexec/ramusb/install-packages"
+        command.extend(["--ro-bind", cache, "/cache", "--tmpfs", "/repo", "--chdir", "/repo",
+                        "--ro-bind", helper, "/install-packages", "--setenv", "HOME", "/root",
+                        "--", "/bin/sh", "/install-packages", package])
+        subprocess.run(command, env=ENV, stdin=subprocess.DEVNULL, check=True)
+
+
+def run(state, layers, argv):
+    command = sandbox(state, layers)
+    command.extend(["--cap-add", "CAP_SETUID", "--cap-add", "CAP_SETGID", "--cap-add", "CAP_SETPCAP",
+                    "--bind", state / "home", "/home/pkg", "--chdir", "/",
+                    "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
+                    "--setenv", "HOME", "/home/pkg", "--setenv", "TERM", os.environ.get("TERM", "xterm"),
+                    "--", "/usr/bin/setpriv", "--clear-groups", "--reuid", str(DESKTOP_ID),
+                    "--regid", str(DESKTOP_ID), "--inh-caps=-all", "--ambient-caps=-all",
+                    "--bounding-set=-all", "--no-new-privs", "--", "/bin/sh", "-ec",
+                    'cd "$HOME"; exec "$@"', "ramusb-pkg", *argv])
+    os.closerange(3, os.sysconf("SC_OPEN_MAX"))
+    os.execve(command[0], command, ENV)
+
+
+def main():
+    import fcntl
+
+    cli = argparse.ArgumentParser(description="Install and run Void packages in a separate RAM environment.")
+    sub = cli.add_subparsers(dest="action", required=True)
+    add = sub.add_parser("install")
+    add.add_argument("network", choices=("tor", "i2p", "ygg"))
+    add.add_argument("package")
+    add.add_argument("mirror", nargs="?")
+    execute = sub.add_parser("run")
+    execute.add_argument("argv", nargs=argparse.REMAINDER)
+    sub.add_parser("shell")
+    args = cli.parse_args()
+    if args.action == "install" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", args.package):
+        cli.error("expected a package name")
+    if args.action == "run" and not args.argv:
+        cli.error("supply a command to run")
+    uid = os.getuid()
+    runtime = Path("/run/user") / str(uid)
+    if uid == 0 or uid != os.geteuid() or runtime.lstat().st_uid != uid or runtime.lstat().st_mode != stat.S_IFDIR | 0o700:
+        raise ValueError("a private desktop runtime directory owned by a regular user is required")
+    if subprocess.check_output(["/usr/bin/stat", "-f", "-c", "%T", runtime], env=ENV).strip() != b"tmpfs":
+        raise ValueError("the desktop runtime directory must be on tmpfs")
+    os.umask(0o022)
+    state = runtime / "ramusb-pkg"
+    state.mkdir(mode=0o700, exist_ok=True)
+    if state.lstat().st_uid != uid or state.lstat().st_mode != stat.S_IFDIR | 0o700:
+        raise ValueError("invalid package state directory")
+    with (state / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        initialize(state)
+        manifest = state / "layers"
+        layers = manifest.read_text().splitlines() if manifest.exists() else []
+        if not all(re.fullmatch(r"layer-[0-9a-f]{32}", layer) for layer in layers):
+            raise ValueError("invalid package environment state")
+        if args.action == "install":
+            install(state, layers, args)
+            return
+    run(state, layers, args.argv if args.action == "run" else ["/bin/sh", "-i"])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"ramusb-pkg: {Path(error.cmd[0]).name} exited with status {error.returncode}")
+    except (OSError, ValueError) as error:
+        sys.exit(f"ramusb-pkg: {error}")

@@ -1,0 +1,261 @@
+#!/usr/bin/python3 -I
+"""Replace the entire live Tor bridge list without putting secrets in argv or logs."""
+
+import argparse
+import base64
+import binascii
+import ipaddress
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+
+
+CONFIG_DIR = Path("/run/ramusb-bridge-config")
+DEFAULTS = "/etc/ramusb/torrc.base"
+SERVICE = "/var/service/ramusb-tor"
+SOCKS = "/run/ramusb-tor/socks"
+TRANSPORTS = {"obfs4", "webtunnel", "snowflake", "meek_lite"}
+LIMIT = 256 * 1024
+
+
+class BridgeError(Exception):
+    pass
+
+
+def normalize_endpoint(value):
+    match = re.fullmatch(r"(?:\[([0-9A-Fa-f:./]+)\]|([0-9.]+)):([0-9]{1,5})", value)
+    if not match:
+        raise BridgeError("expected an IPv4:port or [IPv6]:port bridge address")
+    try:
+        address = ipaddress.ip_address(match[1] or match[2])
+        port = int(match[3])
+        if bool(match[1]) != (address.version == 6) or not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError:
+        raise BridgeError("invalid bridge address or port") from None
+    return f"[{address}]:{port}" if address.version == 6 else f"{address}:{port}"
+
+
+def normalize_bridge(line):
+    # Only emit a fresh Bridge directive from parsed tokens. No torrc quoting,
+    # comments, line continuations or control characters are accepted as data.
+    if not re.fullmatch(r"[\t\x20-\x7e]+", line) or any(c in line for c in "#\\\"'"):
+        raise BridgeError("unexpected character in bridge line")
+    fields = line.split()
+    if fields[0].lower() == "bridge":
+        fields.pop(0)
+    if not fields:
+        raise BridgeError("empty Bridge directive")
+    transport = None
+    if fields[0][:1].isalpha():
+        transport = fields.pop(0)
+        if transport not in TRANSPORTS:
+            raise BridgeError("unsupported transport or directive; expected plain, obfs4, webtunnel, snowflake or meek_lite")
+    if not fields:
+        raise BridgeError("missing bridge address")
+    result = ["Bridge"]
+    if transport:
+        result.append(transport)
+    result.append(normalize_endpoint(fields.pop(0)))
+    if fields and re.fullmatch("[a-fA-F0-9]{40}", fields[0]):
+        result.append(fields.pop(0).upper())
+    if not transport and fields:
+        raise BridgeError("plain bridges accept only an address and optional 40-digit fingerprint")
+    options = {}
+    for item in fields:
+        key, sep, value = item.partition("=")
+        if not sep or not value or not re.fullmatch(r"[A-Za-z0-9_-]+", key) or key in options:
+            raise BridgeError("invalid or repeated transport parameter")
+        options[key] = value
+    if transport == "obfs4":
+        if options.get("iat-mode") not in {"0", "1", "2"}:
+            raise BridgeError("obfs4 requires iat-mode=0, 1 or 2")
+        if "cert" in options:
+            cert = options["cert"].rstrip("=")
+            try:
+                decoded = base64.b64decode(cert + "=" * (-len(cert) % 4), validate=True)
+            except (ValueError, binascii.Error):
+                decoded = b""
+            if len(decoded) != 52:
+                raise BridgeError("invalid obfs4 certificate")
+            options["cert"] = base64.b64encode(decoded).decode("ascii").rstrip("=")
+        elif not (re.fullmatch("[a-fA-F0-9]{40}", options.get("node-id", ""))
+                  and re.fullmatch("[a-fA-F0-9]{64}", options.get("public-key", ""))):
+            raise BridgeError("obfs4 requires cert or a valid node-id and public-key")
+    if transport in {"webtunnel", "meek_lite"}:
+        try:
+            url = urlsplit(options.get("url", ""))
+            valid_url = url.scheme in {"http", "https"} and bool(url.hostname)
+            _ = url.port
+        except ValueError:
+            valid_url = False
+        if not valid_url:
+            raise BridgeError("transport requires a valid url parameter")
+    result.extend(f"{key}={options[key]}" for key in sorted(options))
+    return " ".join(result)
+
+
+def parse_batch(raw):
+    if len(raw) > LIMIT:
+        raise BridgeError("bridge file exceeds 256 KiB")
+    try:
+        lines = raw.decode("utf-8-sig").replace("\r\n", "\n").split("\n")
+    except UnicodeDecodeError:
+        raise BridgeError("bridge file must use UTF-8 text") from None
+    bridges = {}
+    errors = []
+    for number, line in enumerate(lines, start=1):
+        line = line.strip(" \t")
+        if not line or line.startswith("#"):
+            continue
+        try:
+            bridges[normalize_bridge(line)] = None
+        except BridgeError as error:
+            errors.append(f"line {number}: {error}")
+    if errors:
+        raise BridgeError("\n".join(errors[:16]) + ("\nmore invalid lines" if len(errors) > 16 else ""))
+    if not bridges:
+        raise BridgeError("empty bridge list; supply at least one bridge")
+    return list(bridges)
+
+
+def command(args):
+    try:
+        subprocess.run(args, check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=25)
+    except (OSError, subprocess.SubprocessError):
+        raise BridgeError(f"{Path(args[0]).name} failed") from None
+
+
+def validate_config(path):
+    command(["/usr/bin/chpst", "-u", "tor:tor", "/usr/bin/tor", "--verify-config", "-f", str(path)])
+
+
+def render_config(bridges):
+    # Tor treats a defaults torrc as optional. Give both preflight and the
+    # daemon one complete mandatory file instead, including listener policy.
+    policy = Path(DEFAULTS).read_text(encoding="ascii").strip()
+    if not policy:
+        raise BridgeError("missing Tor bridge policy")
+    return "\n".join([policy, *bridges, ""])
+
+
+def socks_ready():
+    try:
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(0.5)
+            sock.connect(SOCKS)
+            sock.sendall(b"\x05\x01\x00")
+            return sock.recv(2, socket.MSG_WAITALL) == b"\x05\x00"
+    except OSError:
+        return False
+
+
+def restart_service(active):
+    command(["/usr/bin/sv", "-w", "15", "restart", SERVICE])
+    if active:
+        until = time.monotonic() + 10
+        while time.monotonic() < until:
+            if socks_ready():
+                return
+            time.sleep(0.1)
+        raise BridgeError("Tor did not open its local SOCKS socket")
+
+
+def activate(candidate, current):
+    validate_config(candidate)
+    previous = current.with_name("previous")
+    previous.unlink(missing_ok=True)
+    if current.exists():
+        # The root-only writer and the setgid tor directory keep backup and
+        # candidate readable by the same unprivileged daemon after rollback.
+        shutil.copy2(current, previous)
+    try:
+        os.replace(candidate, current)
+        try:
+            restart_service(True)
+        except BaseException:
+            restoring = previous.exists()
+            if restoring:
+                os.replace(previous, current)
+            else:
+                current.unlink(missing_ok=True)
+            try:
+                restart_service(restoring)
+            except BridgeError:
+                raise BridgeError("previous configuration restored; Tor service recovery failed") from None
+            raise
+    finally:
+        previous.unlink(missing_ok=True)
+
+
+def import_bridges(bridges):
+    import fcntl
+    import grp
+
+    gid = grp.getgrnam("tor").gr_gid
+    CONFIG_DIR.mkdir(mode=0o750, exist_ok=True)
+    os.chown(CONFIG_DIR, 0, gid)
+    CONFIG_DIR.chmod(0o2750)
+    with (CONFIG_DIR / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        fd, name = tempfile.mkstemp(dir=CONFIG_DIR, prefix="candidate-")
+        candidate = Path(name)
+        try:
+            with os.fdopen(fd, "w", encoding="ascii") as stream:
+                stream.write(render_config(bridges))
+                os.fchown(stream.fileno(), 0, gid)
+                os.fchmod(stream.fileno(), 0o640)
+            activate(candidate, CONFIG_DIR / "current")
+        finally:
+            candidate.unlink(missing_ok=True)
+
+
+def read_input(source):
+    if not source.isatty():
+        return source.read(LIMIT + 1)
+    import termios
+    previous = termios.tcgetattr(source)
+    hidden = previous.copy()
+    hidden[3] &= ~termios.ECHO
+    termios.tcsetattr(source, termios.TCSANOW, hidden)
+    try:
+        print("Paste the bridge lines, then press Ctrl-D on an empty line. Input is hidden.", file=sys.stderr)
+        return source.read(LIMIT + 1)
+    finally:
+        termios.tcsetattr(source, termios.TCSANOW, previous)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("file", nargs="?", help="UTF-8 bridge file; stdin if omitted or '-'")
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        parser.exit(1, "Use sudo ramusb-bridges < bridges.txt or ask the live system administrator.\n")
+    os.umask(0o077)
+    try:
+        if args.file and args.file != "-":
+            with open(args.file, "rb") as source:
+                raw = read_input(source)
+        else:
+            raw = read_input(sys.stdin.buffer)
+        bridges = parse_batch(raw)
+        import_bridges(bridges)
+    except BridgeError as error:
+        parser.exit(1, f"ramusb-bridges: {error}\n")
+    except (OSError, KeyError):
+        parser.exit(1, "ramusb-bridges: could not read input or prepare the local Tor service\n")
+    except KeyboardInterrupt:
+        parser.exit(1, "ramusb-bridges: interrupted\n")
+    print(f"Installed {len(bridges)} unique bridge(s). Tor is listening locally; bootstrap may take time.")
+
+
+if __name__ == "__main__":
+    main()

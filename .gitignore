@@ -1,0 +1,6 @@
+/ramusb-build.*/
+__pycache__/
+/bridges.txt
+/tor-expert-bundle-*.tar.gz
+*.iso
+*.qcow2

@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+case ${1:-} in
+    tor) hint="Import bridges with Super+B. For details run 'ramusb tor' in a terminal (Super+Enter)." ;;
+    i2p|ygg) hint="For details run 'ramusb $1' in a terminal (Super+Enter)." ;;
+    *) exit 2 ;;
+esac
+if ! /usr/local/bin/ramusb "$1"; then
+    exec swaynag -t error -m "Firefox ($1) did not start or exited with an error. $hint"
+fi

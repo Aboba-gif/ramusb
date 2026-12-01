@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+umask 077
+install -d -m 0711 -o tor -g tor /run/ramusb-tor
+install -d -m 0700 -o tor -g tor /run/ramusb-tor-data
+config=/run/ramusb-bridge-config/current
+# No imported bridges means no Tor process and no bootstrap traffic.
+if [ ! -s "$config" ]; then
+    exec chpst -u tor:tor sleep infinity
+fi
+exec chpst -u tor:tor tor -f "$config" >/dev/null 2>&1

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+uid=$(id -u anon)
+install -d -m 0755 /run/user
+install -d -m 0700 -o "$uid" -g "$(id -g anon)" "/run/user/$uid"
+touch /run/ramusb-desktop-ready

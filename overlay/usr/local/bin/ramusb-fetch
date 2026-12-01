@@ -1,0 +1,174 @@
+#!/usr/bin/python3 -I
+import argparse
+import http.client
+import http.server
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+from urllib.parse import urlsplit
+
+
+TOR_MIRROR = "http://lysator7eknrfl47rlyxvgeamrv7ucefgrrlhk7rouv3sna25asetwid.onion/pub/voidlinux/current"
+ENV = {"PATH": "/usr/bin:/bin", "LANG": "C"}
+
+
+def transport(network, mirror):
+    if not mirror.isascii() or any(ord(c) <= 32 or ord(c) == 127 for c in mirror):
+        raise ValueError("invalid mirror URL")
+    url = urlsplit(mirror)
+    host = url.hostname or ""
+    authority = f"[{host}]" if network == "ygg" else host
+    if url.port is not None:
+        authority += f":{url.port}"
+    if (url.scheme not in ("http", "https") or url.username is not None or url.port == 0
+            or url.netloc.lower() != authority
+            or url.query or url.fragment or not re.fullmatch(r"[/a-zA-Z0-9._~+-]*", url.path)
+            or any(part in (".", "..") for part in url.path.split("/"))):
+        raise ValueError("expected an HTTP(S) mirror URL without credentials, query or fragment")
+    if network == "tor":
+        if not re.fullmatch(r"[a-z2-7]{56}\.onion", host):
+            raise ValueError("expected a v3 .onion mirror")
+        return ["--noproxy", "", "--proxy", "socks5h://localhost/run/ramusb-tor/socks",
+                "--proxy-user", "packages:" + secrets.token_hex(12)]
+    if network == "i2p":
+        label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+        if len(host) > 253 or not re.fullmatch(r"(?:" + label + r"\.)+i2p", host):
+            raise ValueError("expected a .i2p mirror")
+        return ["--noproxy", "", "--proxy", "http://127.0.0.1:4444"]
+    if "%" in host or ipaddress.IPv6Address(host) not in ipaddress.IPv6Network("200::/7"):
+        raise ValueError("expected a literal Yggdrasil IPv6 address in 0200::/7")
+    route = json.loads(subprocess.check_output(
+        ["/usr/bin/ip", "-j", "-6", "route", "get", host], env=ENV))
+    if not route or route[0].get("dev") != "ygg0":
+        raise ValueError("mirror is unreachable on ygg0")
+    return ["--noproxy", "*", "--interface", "if!ygg0"]
+
+
+class Repository(http.server.BaseHTTPRequestHandler):
+    timeout = 15
+
+    def log_message(self, *args):
+        pass
+
+    def serve(self, head=False):
+        name = self.path.removeprefix(self.server.prefix)
+        if name == self.path or not re.fullmatch(r"(?:nonfree/)?[A-Za-z0-9][A-Za-z0-9_.+~-]*", name):
+            self.send_error(404)
+            return
+        cmd = ["/usr/bin/curl", "--disable", "--silent", "--show-error", "--globoff",
+               "--proto", "=http,https", "--http1.1", "--suppress-connect-headers",
+               "--connect-timeout", "30", "--speed-time", "120", "--speed-limit", "1",
+               "--dump-header", "-", *self.server.transport]
+        if head:
+            cmd.append("--head")
+        byte_range = self.headers.get("Range", "")
+        if re.fullmatch(r"bytes=[0-9]+-", byte_range):
+            cmd.extend(["--header", "Range: " + byte_range])
+        cmd.extend(["--", self.server.mirror + "/" + name])
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, env=ENV) as curl:
+            try:
+                status = curl.stdout.readline(4096).split()
+                if len(status) < 2 or not status[1].isdigit():
+                    self.send_error(502, "mirror unavailable")
+                    return
+                code = int(status[1])
+                headers = http.client.parse_headers(curl.stdout)
+                if code not in (200, 206):
+                    self.send_error(404 if code == 404 else 502, "mirror refused the requested file")
+                    return
+                self.send_response(code)
+                length = headers.get("Content-Length", "")
+                if re.fullmatch(r"[0-9]+", length):
+                    self.send_header("Content-Length", length)
+                content_range = headers.get("Content-Range", "")
+                if re.fullmatch(r"bytes [0-9]+-[0-9]+/[0-9]+", content_range):
+                    self.send_header("Content-Range", content_range)
+                self.end_headers()
+                if not head:
+                    shutil.copyfileobj(curl.stdout, self.wfile, 65536)
+            finally:
+                if curl.poll() is None:
+                    curl.terminate()
+
+    do_GET = serve
+
+    def do_HEAD(self):
+        self.serve(head=True)
+
+
+def fetch(network, package, mirror, installed_db=Path("/var/db/xbps")):
+    if network not in ("tor", "i2p", "ygg"):
+        raise ValueError("unknown network")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", package):
+        raise ValueError("expected a package name")
+    if not mirror:
+        if network != "tor":
+            raise ValueError("supply a mirror URL on the selected network")
+        mirror = TOR_MIRROR
+    uid = os.getuid()
+    runtime = Path("/run/user") / str(uid)
+    if uid == 0 or uid != os.geteuid():
+        raise ValueError("run as the desktop user")
+    directory = runtime.lstat()
+    if directory.st_uid != uid or directory.st_mode != stat.S_IFDIR | 0o700:
+        raise ValueError("invalid desktop runtime directory")
+    if subprocess.check_output(["/usr/bin/stat", "-f", "-c", "%T", runtime], env=ENV).strip() != b"tmpfs":
+        raise ValueError("the runtime directory must be on tmpfs")
+    options = transport(network, mirror)
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Repository) as server:
+        server.transport, server.mirror = options, mirror.rstrip("/")
+        server.prefix = "/" + secrets.token_hex(16) + "/"
+        repo = f"http://127.0.0.1:{server.server_port}{server.prefix}"
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        cache = tempfile.mkdtemp(prefix="ramusb-packages.", dir=runtime)
+        try:
+            # Remote URL keeps XBPS's signature checks active. --ignore-conf-repos
+            # excludes the system mirrors. The system trust store is read-only to this user.
+            with tempfile.TemporaryDirectory(prefix="ramusb-xbps.", dir=runtime) as root:
+                db = Path(root, "var/db/xbps")
+                db.mkdir(parents=True)
+                system_db = Path("/var/db/xbps")
+                (db / "keys").symlink_to(system_db / "keys")
+                for package_db in Path(installed_db).glob("pkgdb-*.plist"):
+                    shutil.copyfile(package_db, db / package_db.name)
+                subprocess.run(["/usr/bin/xbps-install", "-i", "-R", repo.rstrip("/"),
+                                "-R", repo + "nonfree", "-S", "-D",
+                                "-f", "-y", "-r", root, "-c", cache, "--", package],
+                               env=ENV, stdin=subprocess.DEVNULL, stdout=sys.stderr, check=True)
+            if not list(Path(cache).glob("*.xbps")):
+                raise ValueError("XBPS did not download a package")
+        except BaseException:
+            shutil.rmtree(cache)
+            raise
+        finally:
+            server.shutdown()
+            worker.join()
+    return cache
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Download signed Void packages into RAM.")
+    parser.add_argument("network", choices=("tor", "i2p", "ygg"))
+    parser.add_argument("package")
+    parser.add_argument("mirror", nargs="?", help="repository URL including its directory")
+    args = parser.parse_args()
+    if not args.mirror and args.network != "tor":
+        parser.error("supply a mirror URL on the selected network")
+    try:
+        print(fetch(args.network, args.package, args.mirror))
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"ramusb-fetch: {error}")
+
+
+if __name__ == "__main__":
+    main()
