@@ -1,16 +1,18 @@
-# RAM USB 0.2
+# RAM USB
 
 [![Void Linux · x86_64](docs/badges/void.svg)](https://voidlinux.org/)
 [![Sway · Wayland](docs/badges/sway.svg)](https://swaywm.org/)
 [![Firefox · 3 profiles](docs/badges/firefox.svg)](https://www.firefox.com/)
 [![Tor · bridges](docs/badges/tor.svg)](https://bridges.torproject.org/)
+[![I2P · HTTP proxy](docs/badges/i2p.svg)](https://i2p.net/)
+[![Yggdrasil · IPv6](docs/badges/yggdrasil.svg)](https://yggdrasil-network.github.io/)
 [![License · MIT](docs/badges/license.svg)](LICENSE)
 
 RAM USB — переносная рабочая среда для системного администрирования, сетевой диагностики и аудита безопасности. В основе — Void Linux x86_64 (glibc), runit и Sway на Wayland без XWayland. Firefox открывает отдельные профили для Tor, I2P и Yggdrasil. Инструменты на время работы можно установить через XBPS.
 
 При загрузке dracut копирует сжатый образ с USB в RAM. После извлечения флешки сеанс продолжается. При выключении изменения в системе и домашнем каталоге пропадают. Файлы, записанные на другой диск, остаются на нём.
 
-**Статус 0.2.** Полный образ этой версии ещё предстоит загрузить в QEMU и на физическом компьютере. Изоляция браузера и загрузка в RAM проверялись отдельно. [Проверки и запуск в QEMU](docs/testing.md)
+В [Releases](https://github.com/Aboba-gif/ramusb/releases) доступны исходники. Загрузка полного ISO в QEMU и на физическом компьютере пока не подтверждена. Изоляция браузера и загрузка в RAM проверялись отдельно. [Проверки и запуск в QEMU](docs/testing.md)
 
 ## Сборка
 
